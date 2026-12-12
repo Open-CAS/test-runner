@@ -14,6 +14,7 @@ from functools import reduce
 from tabulate import tabulate
 from tempfile import NamedTemporaryFile
 import argparse
+import csv
 import daemon
 import json
 import os
@@ -384,6 +385,7 @@ Supported commands:
   queue             Print test event queue
   status            Print scope status
   summary           Print scope summary statistics
+  timeline          Print CSV time series of scope progress
   results           Print list of test results
   show              Print details of test result
   log               Print console log for given test event
@@ -858,6 +860,64 @@ class SuperRunnerCli:
         print(f"\n  {'EXECUTION TIME':<{col}}  {fmt_duration(total_duration):>{time_width}}")
         for host, duration in sorted(dut_durations.items()):
             print(f"    {host:<{col - 2}}  {fmt_duration(duration):>{time_width}}")
+
+    def timeline(self, prog, argv):
+        parser = argparse.ArgumentParser(
+            prog=prog,
+            description="Print CSV time series of scope progress, one row per "
+                        "minute, with cumulative result counts"
+        )
+        parser.add_argument('-o', '--output', metavar='FILE',
+                            help="Write CSV to FILE instead of standard output")
+        args = parser.parse_args(argv)
+
+        results = ['PASSED', 'FAILED', 'ERROR', 'EXCEPTION', 'BLOCKED',
+                   'SKIPPED', 'WARNING']
+
+        queue = self.scope_handler.queue()
+        total = len(queue)
+
+        # Number of events finished with given result, keyed by minute
+        finished = {}
+        start_ts = end_ts = None
+        pending = False
+        for test_event in queue:
+            if test_event.get('start-timestamp') is not None:
+                ts = test_event['start-timestamp']
+                start_ts = ts if start_ts is None else min(start_ts, ts)
+            if test_event['status'] != "complete" or \
+                    test_event.get('end-timestamp') is None:
+                if test_event['status'] != "error":
+                    pending = True
+                continue
+            ts = test_event['end-timestamp']
+            end_ts = ts if end_ts is None else max(end_ts, ts)
+            result = test_event.get('result')
+            if result not in results:
+                continue
+            minute = int(ts // 60)
+            finished.setdefault(minute, dict.fromkeys(results, 0))[result] += 1
+
+        out = open(args.output, 'w', newline='') if args.output else sys.stdout
+        try:
+            writer = csv.writer(out)
+            writer.writerow(['TIME', *results, 'TOTAL'])
+            if start_ts is None:
+                return
+            if pending or end_ts is None:
+                end_ts = max(end_ts or 0, datetime.now().timestamp())
+            counts = dict.fromkeys(results, 0)
+            for minute in range(int(start_ts // 60), int(end_ts // 60) + 1):
+                for result, count in finished.get(minute, {}).items():
+                    counts[result] += count
+                writer.writerow([
+                    datetime.fromtimestamp(minute * 60).strftime("%Y-%m-%d %H:%M"),
+                    *(counts[result] for result in results),
+                    total
+                ])
+        finally:
+            if args.output:
+                out.close()
 
     def results(self, prog, argv):
         parser = argparse.ArgumentParser(

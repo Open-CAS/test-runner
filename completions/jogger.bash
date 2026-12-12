@@ -10,7 +10,7 @@ _jogger() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local commands="init tests run rerun delete queue status summary results show log html-log html-logs stdout"
+    local commands="init tests run rerun delete queue status summary timeline results show log html-log html-logs stdout"
 
     # Determine the subcommand
     command=""
@@ -28,6 +28,12 @@ _jogger() {
     # Complete subcommand name
     if [[ -z "$command" ]]; then
         COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+        return
+    fi
+
+    # Complete --output value
+    if [[ "$prev" == "--output" || "$prev" == "-o" ]]; then
+        COMPREPLY=($(compgen -f -- "$cur"))
         return
     fi
 
@@ -60,6 +66,9 @@ _jogger() {
             ;;
         summary)
             COMPREPLY=($(compgen -W "--format" -- "$cur"))
+            ;;
+        timeline)
+            COMPREPLY=($(compgen -W "--output" -- "$cur"))
             ;;
         results)
             COMPREPLY=($(compgen -W "--last --passed --failed --long --format" -- "$cur"))
