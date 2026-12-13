@@ -11,3 +11,9 @@ tests:
     pytest_options:
       example_option: "ABC" # Takes precedence
   - path: tests/cli/test_cli_help_and_version.py::test_cli_help[True]
+  - path: tests/cache_ops
+    exclude:
+      - tests/cache_ops/test_seq_cutoff.py::test_seq_cutoff_multi_core
+
+exclude:
+  - tests/cli/test_cli_help_and_version.py::test_cli_help[False]
