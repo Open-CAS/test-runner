@@ -380,6 +380,17 @@ class ScopeParser:
         self.scope_config_file = ConfigFile(self.scope_config_path)
         self.scope_file = StatusFile("meta/scope.json")
 
+    @staticmethod
+    def __is_excluded(item, exclude):
+        for entry in exclude:
+            entry = entry.rstrip('/')
+            if (item == entry
+                    or item.startswith(entry + "::")
+                    or item.startswith(entry + "/")
+                    or item.startswith(entry + "[")):
+                return True
+        return False
+
     def __parse_config(self):
         log.debug("Reloading scope config...")
         scope_config = self.scope_config_file.load()
@@ -391,14 +402,18 @@ class ScopeParser:
             seed = scope.get('seed', random.randrange(sys.maxsize))
 
         global_pytest_options = scope_config.get('global_pytest_options') or {}
+        global_exclude = scope_config.get('exclude') or []
 
         test_cases = []
         for test_info in scope_config['tests']:
             items = pytest_runner.collect(test_info['path'], seed)
             local_pytest_options = test_info.get('pytest_options') or {}
             pytest_options = (global_pytest_options | local_pytest_options) or None
+            exclude = global_exclude + (test_info.get('exclude') or [])
 
             for item in items:
+                if self.__is_excluded(item, exclude):
+                    continue
                 test_cases.append(TestCase.from_canonical_name(
                     scope_config['tests_path'],
                     item,
