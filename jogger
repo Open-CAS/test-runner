@@ -874,9 +874,12 @@ class SuperRunnerCli:
         results = ['PASSED', 'FAILED', 'ERROR', 'EXCEPTION', 'BLOCKED',
                    'SKIPPED', 'WARNING']
 
-        queue = self.scope_handler.queue()
-        # Each test case is counted once, with its most recent result
-        total = len({te['test-case']['sha'] for te in queue})
+        # Count only test cases in the current scope (skip excluded ones),
+        # each once, with its most recent result
+        scope_shas = {tc['sha'] for tc in self.scope_handler.tests({'full': True})}
+        total = len(scope_shas)
+        queue = [te for te in self.scope_handler.queue()
+                 if te['test-case']['sha'] in scope_shas]
 
         # Completed events as (end timestamp, test case sha, result)
         completed = []
