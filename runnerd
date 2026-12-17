@@ -8,14 +8,14 @@
 import signal
 import threading
 
-from common import ConfigFile, JournalFile, StatusFile, TestCase, TestEvent, JournalParser
+from common import ConfigFile, JournalFile, StatusFile, TestCase, TestEvent, JournalParser, \
+    DEFAULT_DUT_MODE
 
 from pathlib import Path
-from queue import Queue, Empty
 from setproctitle import setproctitle
 from subprocess import Popen, PIPE, DEVNULL
 from tempfile import NamedTemporaryFile
-from threading import Thread, Lock, Event
+from threading import Thread, Lock
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 import argparse
@@ -150,9 +150,20 @@ class DutsManager:
         self.duts_config = None
         self.duts_config_file = duts_config_file
         self.base_dut_config = ConfigFile(self.base_dut_config_path).load()
-        self.duts_queue = DutQueue()
         self.duts = {}
         self.duts_in_use = set()
+        # hosts of free DUTs, the longest unused first
+        self.free_hosts = []
+        self.duts_state_file = StatusFile("meta/duts.json")
+        self.modes = {}
+
+    def __refresh_modes(self):
+        modes = self.duts_state_file.load().get('modes', {})
+        for host in self.duts:
+            mode = modes.get(host, DEFAULT_DUT_MODE)
+            if mode != self.modes.get(host, DEFAULT_DUT_MODE):
+                log.info(f"DUT {host} mode changed to {mode}")
+        self.modes = modes
 
     def collect_duts(self):
         start_time = time.time()
@@ -185,6 +196,8 @@ class DutsManager:
                     log.info(f"Removing DUT {host} from scope (currently running test "
                              "will NOT be terminated)")
                     del self.duts[host]
+                    if host in self.free_hosts:
+                        self.free_hosts.remove(host)
             for config in configured_duts:
                 host = config["host"]
                 merged_config = {**self.base_dut_config, **config}
@@ -194,49 +207,37 @@ class DutsManager:
                 if add_dut:
                     log.info(f"Adding DUT {host} to scope")
                     if host not in self.duts_in_use:
-                        self.duts_queue.put(self.duts[host])
+                        self.free_hosts.append(host)
                     else:
-                        log.debug(f"DUT {host} is already in use - skip adding to queue")
+                        log.debug(f"DUT {host} is already in use - skip adding to free DUTs")
             log.debug("DUTs config reloaded")
 
-    def get_free_dut(self, working: Event):
-        while working.is_set():
-            try:
-                dut = self.duts_queue.get(block=True, timeout=0.5)
-            except Empty:
-                continue
-            with self.duts_lock:
-                if dut.host in self.duts:
-                    self.duts_in_use.add(dut.host)
-                    return dut
+    def assign_test(self, start_test):
+        """
+        Find a free DUT for which there is a test to run and mark it as used.
+
+        start_test(host, assigned_only) should start the next test suitable for
+        given host and return its test event, or None if there isn't any.
+        """
+        with self.duts_lock:
+            self.__refresh_modes()
+            for host in self.free_hosts:
+                mode = self.modes.get(host, DEFAULT_DUT_MODE)
+                if mode not in ['manual', 'auto']:
+                    continue
+                test_event = start_test(host, assigned_only=(mode == 'manual'))
+                if test_event is not None:
+                    self.free_hosts.remove(host)
+                    self.duts_in_use.add(host)
+                    return self.duts[host], test_event
+        return None, None
 
     def mark_free(self, dut):
         with self.duts_lock:
             self.duts_in_use.remove(dut.host)
-            # re-queue only currently configured DUTs
+            # only currently configured DUTs can be used again
             if dut.host in self.duts:
-                # use current DUT entry (might be updated in the meantime)
-                self.duts_queue.put(self.duts[dut.host])
-
-
-class DutQueue(Queue):
-    """Queue with unique DUT entries"""
-    def __init__(self):
-        super().__init__()
-        self.dut_set = set()
-        self.set_lock = Lock()
-
-    def put(self, dut: Dut, block=True, timeout=None):
-        with self.set_lock:
-            if dut.host not in self.dut_set:
-                self.dut_set.add(dut.host)
-                super().put(dut, block, timeout)
-
-    def get(self, block=True, timeout=None) -> Dut:
-        dut = super().get(block, timeout)
-        with self.set_lock:
-            self.dut_set.remove(dut.host)
-        return dut
+                self.free_hosts.append(dut.host)
 
 
 class TestManager:
@@ -249,12 +250,7 @@ class TestManager:
         self.__load_progress()
         self.journal_file = JournalFile("meta/journal.json")
         self.journal_file.create()
-        self.journal_event = Event()
-        self.journal_observer = Observer()
-        self.journal_observer.schedule(EventHandler(self.__collect_tests),
-                                       self.journal_file.path, recursive=True)
-        self.journal_observer.start()
-        self.__collect_tests()
+        self.collect_tests()
 
     def __load_progress(self):
         self.test_events_complete.clear()
@@ -276,7 +272,7 @@ class TestManager:
         self.test_events_todo.clear()
         self.test_events_todo = JournalParser(self.journal_file).parse()
 
-    def __collect_tests(self):
+    def collect_tests(self):
         if not self.journal_file.need_reload():
             return
         log.debug("Collecting tests")
@@ -290,22 +286,22 @@ class TestManager:
                     continue
                 test_events.append(test_event)
             self.test_events_todo = test_events
-            if self.test_events_todo:
-                self.journal_event.set()
 
-    def get_next_test(self):
-        self.journal_event.clear()
-        if not self.test_events_todo:
-            self.__collect_tests()
-            self.journal_event.wait()
+    def start_next_test(self, host, assigned_only):
         with self.lock:
-            return self.test_events_todo.pop(0)
-
-    def mark_started(self, test_event):
-        with self.lock:
+            for i, test_event in enumerate(self.test_events_todo):
+                assigned_host = test_event.get('assigned-host')
+                if assigned_host == host or (assigned_host is None and not assigned_only):
+                    break
+            else:
+                return None
+            del self.test_events_todo[i]
+            test_event['host'] = host
+            test_event['start-timestamp'] = time.time()
             test_event['status'] = "started"
             self.test_events_in_progress.append(test_event)
             self.__append_progress(test_event)
+            return test_event
 
     def mark_complete(self, test_event):
         with self.lock:
@@ -348,10 +344,12 @@ class MasterRunner:
         self.results_collector = ResultsCollector()
         self.results_collector.collect()
         self.working = threading.Event()
+        self.dut_freed = threading.Event()
 
     def run(self):
         def test_run_complete(dut, test_event):
             self.duts_manager.mark_free(dut)
+            self.dut_freed.set()
             test_event['end-timestamp'] = time.time()
             self.test_manager.mark_complete(test_event)
             self.results_collector.collect()
@@ -368,18 +366,14 @@ class MasterRunner:
         collector_thread.start()
 
         while self.working.is_set():
-            log.debug("Looking for the next test...")
-            test_event = self.test_manager.get_next_test()
-            log.debug(f"Found test {test_event}")
-            log.debug("Looking for a free DUT...")
-            dut = self.duts_manager.get_free_dut(self.working)
+            self.dut_freed.clear()
+            self.test_manager.collect_tests()
+            dut, test_event = self.duts_manager.assign_test(self.test_manager.start_next_test)
             if dut is None:
-                # when execution is interrupted
-                break
-            log.debug(f"Found DUT {dut.host}")
-            test_event['host'] = dut.host
-            test_event['start-timestamp'] = time.time()
-            self.test_manager.mark_started(test_event)
+                # check again for new tests and DUT mode changes after a while
+                self.dut_freed.wait(timeout=0.5)
+                continue
+            log.debug(f"Assigned test {test_event} to DUT {dut.host}")
             dut.run_test(test_event, test_run_complete)
 
         collector_thread.join()

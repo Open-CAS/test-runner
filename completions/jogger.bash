@@ -4,13 +4,20 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 
+# Print host names from duts_config.yml
+_jogger_hosts() {
+    if [[ -f configs/duts_config.yml ]]; then
+        grep -oP '(?<=host:\s")[^"]+' configs/duts_config.yml
+    fi
+}
+
 _jogger() {
     local cur prev command
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local commands="init tests run rerun delete queue status summary timeline results show log html-log html-logs stdout"
+    local commands="init tests run run-single rerun delete queue status summary timeline results show log html-log html-logs stdout duts dut-mode"
 
     # Determine the subcommand
     command=""
@@ -53,6 +60,13 @@ _jogger() {
         run)
             COMPREPLY=($(compgen -W "--failed --not-passed --missing --include-queued --long --format" -- "$cur"))
             ;;
+        run-single)
+            if [[ "$prev" == "run-single" ]]; then
+                COMPREPLY=($(compgen -W "$(_jogger_hosts)" -- "$cur"))
+            else
+                COMPREPLY=($(compgen -W "--long --format" -- "$cur"))
+            fi
+            ;;
         rerun)
             COMPREPLY=($(compgen -W "--long --format" -- "$cur"))
             ;;
@@ -83,12 +97,17 @@ _jogger() {
         html-logs)
             COMPREPLY=($(compgen -W "--passed --failed" -- "$cur"))
             ;;
+        duts)
+            COMPREPLY=($(compgen -W "--long --format" -- "$cur"))
+            ;;
         stdout)
-            # Complete host names from duts_config.yml
-            if [[ -f configs/duts_config.yml ]]; then
-                local hosts
-                hosts=$(grep -oP '(?<=host:\s")[^"]+' configs/duts_config.yml)
-                COMPREPLY=($(compgen -W "$hosts" -- "$cur"))
+            COMPREPLY=($(compgen -W "$(_jogger_hosts)" -- "$cur"))
+            ;;
+        dut-mode)
+            if [[ "$prev" == "dut-mode" ]]; then
+                COMPREPLY=($(compgen -W "disabled manual auto" -- "$cur"))
+            else
+                COMPREPLY=($(compgen -W "$(_jogger_hosts)" -- "$cur"))
             fi
             ;;
     esac

@@ -16,7 +16,16 @@ directory run `jogger init`.
 3. Edit `configs/scope_config.yml`. Set path to OCL tests directory
 and provide list of tests to be included in scope.
 4. Start runner daemon by running `runnerd`.
-5. At this point you should be able to run selected tests and check scope
+5. Set DUTs mode by running `jogger dut-mode <mode> <host>...`:
+   - `disabled` - DUT does not get any tests. This is the default, so newly added
+     DUTs are not used until you decide so.
+   - `manual` - DUT runs only a single test at a time, started with `jogger
+     run-single <host> <id>`. Another one can be started only after the previous
+     one completes.
+   - `auto` - DUT gets next test from the queue after completing the previous one.
+
+   Use `jogger duts` to list DUTs and their status.
+6. At this point you should be able to run selected tests and check scope
 progress using `jogger` utility.
 
 ## Usage
