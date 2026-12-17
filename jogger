@@ -865,7 +865,7 @@ class SuperRunnerCli:
         parser = argparse.ArgumentParser(
             prog=prog,
             description="Print CSV time series of scope progress, one row per "
-                        "minute, with cumulative result counts"
+                        "minute, with counts of test cases by their latest result"
         )
         parser.add_argument('-o', '--output', metavar='FILE',
                             help="Write CSV to FILE instead of standard output")
@@ -874,11 +874,15 @@ class SuperRunnerCli:
         results = ['PASSED', 'FAILED', 'ERROR', 'EXCEPTION', 'BLOCKED',
                    'SKIPPED', 'WARNING']
 
-        queue = self.scope_handler.queue()
-        total = len(queue)
+        # Count only test cases in the current scope (skip excluded ones),
+        # each once, with its most recent result
+        scope_shas = {tc['sha'] for tc in self.scope_handler.tests({'full': True})}
+        total = len(scope_shas)
+        queue = [te for te in self.scope_handler.queue()
+                 if te['test-case']['sha'] in scope_shas]
 
-        # Number of events finished with given result, keyed by minute
-        finished = {}
+        # Completed events as (end timestamp, test case sha, result)
+        completed = []
         start_ts = end_ts = None
         pending = False
         for test_event in queue:
@@ -892,11 +896,9 @@ class SuperRunnerCli:
                 continue
             ts = test_event['end-timestamp']
             end_ts = ts if end_ts is None else max(end_ts, ts)
-            result = test_event.get('result')
-            if result not in results:
-                continue
-            minute = int(ts // 60)
-            finished.setdefault(minute, dict.fromkeys(results, 0))[result] += 1
+            completed.append((ts, test_event['test-case']['sha'],
+                              test_event.get('result')))
+        completed.sort(key=lambda entry: entry[0])
 
         out = open(args.output, 'w', newline='') if args.output else sys.stdout
         try:
@@ -907,9 +909,19 @@ class SuperRunnerCli:
             if pending or end_ts is None:
                 end_ts = max(end_ts or 0, datetime.now().timestamp())
             counts = dict.fromkeys(results, 0)
+            last_result = {}
+            idx = 0
             for minute in range(int(start_ts // 60), int(end_ts // 60) + 1):
-                for result, count in finished.get(minute, {}).items():
-                    counts[result] += count
+                while idx < len(completed) and \
+                        int(completed[idx][0] // 60) <= minute:
+                    _, tc_sha, result = completed[idx]
+                    idx += 1
+                    previous = last_result.get(tc_sha)
+                    if previous in counts:
+                        counts[previous] -= 1
+                    last_result[tc_sha] = result
+                    if result in counts:
+                        counts[result] += 1
                 writer.writerow([
                     datetime.fromtimestamp(minute * 60).strftime("%Y-%m-%d %H:%M"),
                     *(counts[result] for result in results),
