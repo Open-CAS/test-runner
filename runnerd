@@ -52,6 +52,10 @@ class EventHandler(FileSystemEventHandler):
         self.callback()
 
 
+class CollectError(Exception):
+    pass
+
+
 class PytestRunner:
     def __init__(self, test_dir=None, log_dir=None, stdout_path=None):
         self.test_dir = test_dir
@@ -88,8 +92,17 @@ class PytestRunner:
             cmd += f"cd {self.test_dir}; "
         cmd += f"pytest --collect-only --random-seed={seed} -q \"{test_path}\""
         process = Popen(cmd, shell=True, stdout=PIPE, stderr=PIPE)
-        stdout, _ = process.communicate()
-        return stdout.decode('ascii').splitlines()[:-2]
+        stdout, stderr = process.communicate()
+        stdout = stdout.decode('utf-8', errors='replace')
+        # 0 - tests collected, 5 - no tests collected
+        if process.returncode not in [0, 5]:
+            output = (stdout + stderr.decode('utf-8', errors='replace')).strip()
+            raise CollectError(f"Collecting '{test_path}' failed (pytest exit code "
+                               f"{process.returncode}):\n{output}")
+        # Test ids are followed by an empty line and then by the summary,
+        # optionally preceded by other sections, e.g. warnings summary
+        lines = stdout.splitlines()
+        return lines[:lines.index("")] if "" in lines else []
 
 
 class Dut:
@@ -391,9 +404,19 @@ class ScopeParser:
                 return True
         return False
 
+    def __reload_config(self):
+        try:
+            self.__parse_config()
+        except Exception as e:
+            log.error(f"Failed to reload scope config, keeping the previous scope: {e}")
+
     def __parse_config(self):
         log.debug("Reloading scope config...")
         scope_config = self.scope_config_file.load()
+        if scope_config is None:
+            # file is being written, it will be reloaded on next modification
+            log.debug("Scope config is empty")
+            return
         scope = self.scope_file.load()
         pytest_runner = PytestRunner(test_dir=scope_config['tests_path'])
         if 'seed' in scope_config:
@@ -431,7 +454,7 @@ class ScopeParser:
     def start(self):
         self.__parse_config()
         self.observer = Observer()
-        self.observer.schedule(EventHandler(self.__parse_config),
+        self.observer.schedule(EventHandler(self.__reload_config),
                                self.scope_config_path, recursive=True)
         self.observer.start()
 
@@ -483,7 +506,11 @@ if __name__ == '__main__':
 
     print("Preparing scope")
     scope_parser = ScopeParser()
-    scope_parser.start()
+    try:
+        scope_parser.start()
+    except CollectError as e:
+        print(e)
+        exit(1)
 
     runner = MasterRunner()
 
