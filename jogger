@@ -7,7 +7,7 @@
 #
 
 from common import ConfigFile, JournalFile, StatusFile, TestCase, TestEvent, JournalParser, \
-    min_sha_prefix_len
+    min_sha_prefix_len, meta_lock, DUT_MODES, DEFAULT_DUT_MODE
 
 from datetime import datetime, timedelta
 from functools import reduce
@@ -104,12 +104,18 @@ class ListPrinter:
             self.print_table()
 
 
+class RunSingleError(Exception):
+    pass
+
+
 class ScopeHandler:
     def __init__(self):
         self.journal_file = JournalFile("meta/journal.json")
         self.progress_file = StatusFile("meta/progress.json")
         self.scope_file = StatusFile("meta/scope.json")
         self.results_file = StatusFile("meta/results.json")
+        self.duts_state_file = StatusFile("meta/duts.json")
+        self.duts_config_file = ConfigFile("configs/duts_config.yml")
 
     @staticmethod
     def test2canon(test):
@@ -192,10 +198,28 @@ class ScopeHandler:
 
     def run(self, req):
         tests = reduce(lambda acc, sha: acc + self.__tests_by_sha(sha), req, [])
+        return self.__add_test_events(tests)
+
+    def run_single(self, sha, host):
+        def find(tests):
+            return next((tc for tc in tests if tc['sha'].startswith(sha)), None)
+
+        test_case = find(self.__get_tests(full=True))
+        if test_case is None:
+            if find(self.__get_tests(collapsed=True)):
+                raise RunSingleError(f"Id '{sha}' refers to a collapsed test, "
+                                     "select one of its test cases instead")
+            raise RunSingleError(f"Test with id '{sha}' not found")
+        # don't let anyone else take the DUT between the check and the assignment
+        with meta_lock:
+            self.check_dut_available(host)
+            return self.__add_test_events([test_case], {'assigned-host': host})
+
+    def __add_test_events(self, tests, data={}):
         test_events = []
         with self.journal_file.record() as journal:
             for test_case in tests:
-                test_event = TestEvent.new(test_case, {'status': "queued"})
+                test_event = TestEvent.new(test_case, {'status': "queued", **data})
                 test_events.append(test_event)
                 journal.append({
                     'type': "add",
@@ -295,6 +319,52 @@ class ScopeHandler:
 
         return results
 
+    def __get_dut_hosts(self):
+        config = self.duts_config_file.load() or {}
+        return [dut['host'] for dut in config.get('duts') or []]
+
+    def duts(self):
+        modes = self.duts_state_file.load().get('modes', {})
+
+        # Use progress directly rather than the queue, as a running test event
+        # might have been deleted from the journal in the meantime
+        progress = {}
+        for entry in self.progress_file.load().get('test-events', []):
+            progress[entry['sha']] = entry
+        # Test events assigned to DUT, but not yet picked up by the daemon
+        test_events = {event['assigned-host']: event for event in self.__get_journal()
+                       if 'assigned-host' in event and event['sha'] not in progress}
+        test_events.update({entry['host']: TestEvent(entry) for entry in progress.values()
+                            if entry['status'] == "started"})
+
+        return [{
+            'host': host,
+            'mode': modes.get(host, DEFAULT_DUT_MODE),
+            'test-event': test_events.get(host)
+        } for host in self.__get_dut_hosts()]
+
+    def check_dut_available(self, host):
+        """Raise RunSingleError if test can't be manually assigned to the DUT"""
+        dut = next((dut for dut in self.duts() if dut['host'] == host), None)
+        if dut is None:
+            raise RunSingleError(f"DUT '{host}' not found")
+        if dut['mode'] != 'manual':
+            raise RunSingleError(f"DUT '{host}' is not in manual mode "
+                                 f"(current mode: {dut['mode']})")
+        if dut['test-event']:
+            raise RunSingleError(f"DUT '{host}' is busy with test "
+                                 f"{dut['test-event']['test-case']}")
+
+    def set_duts_mode(self, hosts, mode):
+        """Returns list of unknown hosts. If there are any, nothing is changed."""
+        known_hosts = self.__get_dut_hosts()
+        unknown = [host for host in hosts if host not in known_hosts]
+        if unknown:
+            return unknown
+        with self.duts_state_file.edit() as state:
+            state.setdefault('modes', {}).update({host: mode for host in hosts})
+        return []
+
     def test_case_prefix_len(self):
         tests = self.__get_tests(full=True, collapsed=True)
         return min_sha_prefix_len([tc['sha'] for tc in tests])
@@ -380,6 +450,7 @@ Supported commands:
   init              Initialize new test scope
   tests             Print list of test cases
   run               Run specified tests or select them interactively
+  run-single        Run single test on selected DUT in manual mode
   rerun             Re-queue a test case from given event
   delete            Delete test events from the queue
   queue             Print test event queue
@@ -392,6 +463,8 @@ Supported commands:
   html-logs         Open log(s) for given test case in default browser
   html-log          Open log for given test event in default browser
   stdout            Show pytest standard output on selected DUT
+  duts              Print list of DUTs and their status
+  dut-mode          Set mode of selected DUTs (disabled, manual or auto)
 """
 
 
@@ -539,6 +612,25 @@ class SuperRunnerCli:
         test_events = self.scope_handler.run(to_run)
         self.__print_test_events(args, test_events)
 
+    def run_single(self, prog, argv):
+        parser = argparse.ArgumentParser(
+            prog=prog,
+            description="Run single test on selected DUT. The DUT has to be in manual "
+                        "mode and not running anything."
+        )
+        parser.add_argument('host')
+        parser.add_argument('id')
+        parser.add_argument('--long', action='store_true')
+        parser.add_argument('--format', choices=['table', 'json'], default='table')
+        args = parser.parse_args(argv)
+
+        try:
+            test_events = self.scope_handler.run_single(args.id, args.host)
+        except RunSingleError as e:
+            error(e)
+            exit(1)
+        self.__print_test_events(args, test_events)
+
     def rerun(self, prog, argv):
         parser = argparse.ArgumentParser(
             prog=prog,
@@ -647,7 +739,7 @@ class SuperRunnerCli:
                 'test': test_case.test(),
                 'status': test_event['status'],
                 'result': self.__color_result(result) if result else "",
-                'dut': test_event.get('host', ""),
+                'dut': test_event.get('host', test_event.get('assigned-host', "")),
                 'duration': test_event.duration()
             })
         p.print()
@@ -1102,6 +1194,75 @@ class SuperRunnerCli:
             exit(1)
 
         os.system(f"tail -f results/{args.host}/stdout")
+
+    def duts(self, prog, argv):
+        parser = argparse.ArgumentParser(
+            prog=prog,
+            description="Print list of DUTs and their status"
+        )
+        parser.add_argument('--long', action='store_true')
+        parser.add_argument('--format', choices=['table', 'json'], default='table')
+        args = parser.parse_args(argv)
+
+        prefix_len = self.scope_handler.test_event_prefix_len()
+
+        p = ListPrinter(args.format)
+        test_field = ('function', 'test')[args.long]
+        test_event_field = ('event-id', 'event-sha')[args.long]
+        p.setHeader([
+            ('DUT', 'dut'),
+            ('Mode', 'mode'),
+            ('Status', 'status'),
+            ('Event', test_event_field),
+            ('Test', test_field),
+            ('Duration', 'duration')
+        ])
+        for dut in self.scope_handler.duts():
+            test_event = dut['test-event']
+            entry = {
+                'dut': dut['host'],
+                'mode': dut['mode'],
+                'status': "idle",
+                'event-id': "",
+                'event-sha': "",
+                'function': "",
+                'test': "",
+                'duration': ""
+            }
+            if test_event:
+                test_case = test_event['test-case']
+                entry.update({
+                    'status': ("queued", "running")[test_event['status'] == "started"],
+                    'event-id': test_event['sha'][:prefix_len],
+                    'event-sha': test_event['sha'],
+                    'function': test_case.function(),
+                    'test': test_case.test(),
+                    'duration': str(test_event.duration())
+                })
+            p.addEntry(entry)
+        p.print()
+
+    def dut_mode(self, prog, argv):
+        parser = argparse.ArgumentParser(
+            prog=prog,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            description="Set mode of selected DUTs. Tests that are already running are "
+                        "continued.\n\n"
+                        "  disabled  DUT does not get any tests (default)\n"
+                        "  manual    DUT runs only a single test at a time, started with\n"
+                        "            'run-single' command\n"
+                        "  auto      DUT gets next test from the queue after completing the\n"
+                        "            previous one"
+        )
+        parser.add_argument('mode', choices=DUT_MODES)
+        parser.add_argument('hosts', nargs='+', metavar='host')
+        args = parser.parse_args(argv)
+
+        unknown = self.scope_handler.set_duts_mode(args.hosts, args.mode)
+        for host in unknown:
+            error(f"DUT '{host}' not found")
+        if unknown:
+            exit(1)
 
 
 if __name__ == '__main__':

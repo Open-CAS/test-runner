@@ -19,6 +19,12 @@ import yaml
 
 meta_lock = FileLock("meta/runner.lock")
 
+# disabled - DUT does not get any test events
+# manual   - DUT gets only a test event explicitly assigned to it, one at a time
+# auto     - DUT gets next test event from the queue after completing the previous one
+DUT_MODES = ['disabled', 'manual', 'auto']
+DEFAULT_DUT_MODE = 'disabled'
+
 
 class ConfigFile:
     def __init__(self, path):
